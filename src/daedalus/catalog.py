@@ -38,6 +38,8 @@ class SourceProfile:
     volume_non_null_ratio: float | None
     mechanics_class: str
     mechanics_signature: str
+    rows_sampled: int
+    mechanics_is_partial_scan: bool
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -78,6 +80,7 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
     symbol, suffix = _parse_name(path)
     digest = sha256_file(path)
     try:
+        # Metrics below are computed from at most `sample_rows`.
         df = pd.read_csv(path, nrows=sample_rows)
     except Exception as exc:
         raise ValueError(f"Unable to parse CSV {path}: {exc}") from exc
@@ -143,6 +146,11 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
         "median_true_range_bps": None if med_tr is None else round(med_tr, 6),
         "has_volume": has_volume,
     }
+    # Metrics come from the head sample only. When the file is longer than the
+    # sample, a whole-file mechanics claim cannot be made, so the class fails
+    # closed instead of presenting head-sample behaviour as file-wide fact.
+    rows_sampled = int(len(df))
+    partial_scan = rows > rows_sampled
     if dup > 0.01:
         mechanics_class = "repeated_timestamp_sequence"
     elif backward > 0.001:
@@ -153,6 +161,8 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
         mechanics_class = "variable_cadence_like"
     else:
         mechanics_class = "unresolved"
+    if partial_scan:
+        mechanics_class = "partial_scan_unresolved"
 
     return SourceProfile(
         path=str(path), filename=path.name, symbol_hint=symbol, suffix_hint=suffix,
@@ -163,6 +173,7 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
         fractional_timestamp_ratio=frac, zero_range_ratio=zero_range,
         median_true_range_bps=med_tr, volume_non_null_ratio=vol_ratio,
         mechanics_class=mechanics_class, mechanics_signature=stable_hash(mechanics)[:20],
+        rows_sampled=rows_sampled, mechanics_is_partial_scan=partial_scan,
     )
 
 
