@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from daedalus.config import ShadowConfig
@@ -31,6 +33,7 @@ def test_shadow_summary_uses_only_matured_forward_observations(tmp_path):
     assert s['mature_observations'] == 2
     assert s['signal_count'] == 2
     assert s['auc'] == 1.0
+    assert s['auc_defined'] is True
     assert s['signal_hit_rate'] == 1.0
     assert s['cumulative_log_return_repriced'] > 0
     assert len(s['calibration_bins']) >= 1
@@ -111,3 +114,51 @@ def test_apply_health_status_creates_auditable_event(tmp_path):
     assert book.candidate('c1')['status'] == 'SHADOW_WARMING'
     history = book.status_history('c1')
     assert history[-1]['to_status'] == 'SHADOW_WARMING'
+
+
+@pytest.mark.parametrize("realized_return,probability", [(0.01, 0.99), (-0.01, 0.01)])
+def test_single_class_auc_is_unknown_and_health_is_not_evaluable(tmp_path, realized_return, probability):
+    book = ShadowBook(tmp_path / 'single-class.sqlite3')
+    book.register('c1', _manifest())
+    for i in range(40):
+        pid = book.record_prediction('c1', probability, float(i))
+        book.settle_prediction(pid, realized_return)
+    summary = book.summary('c1', recent_window=20)
+    assert summary['auc'] is None
+    assert summary['auc_defined'] is False
+    assert summary['recent']['auc'] is None
+    assert summary['recent']['auc_defined'] is False
+    assert summary['brier'] < 0.001
+    json.dumps(summary, allow_nan=False)
+
+    health = book.health('c1', ShadowConfig(min_mature_observations=20, recent_window=20))
+    assert health.recommended_status == 'SHADOW_WATCH'
+    assert 'auc_undefined_single_class' in health.warnings
+    assert 'recent_auc_undefined_single_class' in health.warnings
+    assert 'auc_degraded_vs_protected_reference' not in health.failures
+    assert 'recent_auc_breakdown' not in health.failures
+
+
+def test_single_class_recent_window_does_not_report_auc_breakdown(tmp_path):
+    book = ShadowBook(tmp_path / 'recent-single-class.sqlite3')
+    book.register('c1', _manifest())
+    for i in range(40):
+        positive = i >= 20
+        pid = book.record_prediction('c1', 0.99 if positive else 0.01, float(i))
+        book.settle_prediction(pid, 0.01 if positive else -0.01)
+    health = book.health('c1', ShadowConfig(min_mature_observations=20, recent_window=20))
+    assert health.current_metrics['auc'] == 1.0
+    assert health.current_metrics['auc_defined'] is True
+    assert health.recent_metrics['auc'] is None
+    assert health.recent_metrics['auc_defined'] is False
+    assert 'recent_auc_undefined_single_class' in health.warnings
+    assert 'recent_auc_breakdown' not in health.failures
+
+
+def test_empty_shadow_summary_has_no_auc_measurement(tmp_path):
+    book = ShadowBook(tmp_path / 'empty.sqlite3')
+    book.register('c1', _manifest())
+    summary = book.summary('c1')
+    assert summary['mature_observations'] == 0
+    assert summary['auc'] is None
+    assert summary['auc_defined'] is False

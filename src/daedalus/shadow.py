@@ -107,8 +107,9 @@ def _finite_float(name: str, value: float) -> float:
     return out
 
 
-def _safe_auc(y: np.ndarray, p: np.ndarray) -> float:
-    return float(roc_auc_score(y, p)) if len(y) and len(np.unique(y)) > 1 else 0.5
+def _safe_auc(y: np.ndarray, p: np.ndarray) -> float | None:
+    # Ranking cannot be measured until both outcome classes are present.
+    return float(roc_auc_score(y, p)) if len(y) and len(np.unique(y)) > 1 else None
 
 
 def _max_drawdown_from_log_pnl(pnl: np.ndarray) -> tuple[float, float]:
@@ -517,13 +518,13 @@ class ShadowBook:
         calibration_bins: int,
     ) -> dict[str, Any]:
         if not rows:
-            return {"mature_observations": 0}
+            return {"mature_observations": 0, "auc": None, "auc_defined": False}
         p = np.asarray([float(r["probability"]) for r in rows], dtype=float)
         ret = np.asarray([float(r["realized_return"]) for r in rows], dtype=float)
         finite = np.isfinite(p) & np.isfinite(ret)
         p, ret = np.clip(p[finite], 1e-9, 1 - 1e-9), ret[finite]
         if not len(p):
-            return {"mature_observations": 0}
+            return {"mature_observations": 0, "auc": None, "auc_defined": False}
         y = (ret > 0).astype(int)
         prevalence = float(np.mean(y))
         baseline = float(np.clip(prevalence, 1e-9, 1 - 1e-9))
@@ -553,6 +554,7 @@ class ShadowBook:
             "mature_observations": int(len(p)),
             "positive_prevalence": prevalence,
             "auc": auc,
+            "auc_defined": auc is not None,
             "brier": brier,
             "brier_baseline": brier_base,
             "brier_improvement": brier_base - brier,
@@ -651,7 +653,10 @@ class ShadowBook:
             )
 
         ref_auc = reference.get("auc")
-        if ref_auc is not None and current.get("auc", 0.5) < ref_auc - cfg.max_auc_drop_vs_reference:
+        current_auc = current["auc"]
+        if current_auc is None:
+            warnings.append("auc_undefined_single_class")
+        elif ref_auc is not None and current_auc < ref_auc - cfg.max_auc_drop_vs_reference:
             failures.append("auc_degraded_vs_protected_reference")
         ref_brier = reference.get("brier")
         if ref_brier is not None and current.get("brier", 1.0) > ref_brier + cfg.max_brier_degradation_vs_reference:
@@ -667,7 +672,10 @@ class ShadowBook:
             warnings.append("insufficient_forward_signals")
 
         if len(recent_rows) >= max(20, min(cfg.recent_window, cfg.min_mature_observations)):
-            if recent.get("auc", 0.5) < current.get("auc", 0.5) - cfg.max_recent_auc_drop:
+            recent_auc = recent["auc"]
+            if recent_auc is None:
+                warnings.append("recent_auc_undefined_single_class")
+            elif current_auc is not None and recent_auc < current_auc - cfg.max_recent_auc_drop:
                 failures.append("recent_auc_breakdown")
             if recent.get("brier", 1.0) > current.get("brier", 1.0) + cfg.max_recent_brier_degradation:
                 failures.append("recent_brier_breakdown")

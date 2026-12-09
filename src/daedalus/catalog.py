@@ -33,7 +33,10 @@ class SourceProfile:
     duplicate_timestamp_ratio: float
     backward_timestamp_ratio: float
     fractional_timestamp_ratio: float
-    zero_range_ratio: float
+    zero_range_ratio: float | None
+    ohlc_sample_rows_measured: int
+    ohlc_sample_rows_unmeasured: int
+    ohlc_sample_is_complete: bool
     median_true_range_bps: float | None
     volume_non_null_ratio: float | None
     mechanics_class: str
@@ -115,18 +118,27 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
             reg = 0.0
 
     ohlc = {k: lower.get(k) for k in ("open", "high", "low", "close")}
+    measured_rows = 0
     if all(ohlc.values()) and not df.empty:
-        high = pd.to_numeric(df[ohlc["high"]], errors="coerce")
-        low = pd.to_numeric(df[ohlc["low"]], errors="coerce")
-        close = pd.to_numeric(df[ohlc["close"]], errors="coerce")
-        rng = (high - low).abs()
-        zero_range = float((rng.fillna(0) == 0).mean())
-        base = close.abs().replace(0, np.nan)
-        tr_bps = (rng / base * 10_000).replace([np.inf, -np.inf], np.nan).dropna()
+        prices = pd.DataFrame({
+            key: pd.to_numeric(df[column], errors="coerce")
+            for key, column in ohlc.items()
+        })
+        with np.errstate(over="ignore", invalid="ignore"):
+            rng = (prices["high"] - prices["low"]).abs()
+        # The ratio describes measurable OHLC rows in this sample. Missing or
+        # nonfinite prices are counted explicitly, never converted to flat bars.
+        measured = np.isfinite(prices).all(axis=1) & np.isfinite(rng)
+        measured_rows = int(measured.sum())
+        zero_range = float((rng[measured] == 0).mean()) if measured_rows else None
+        base = prices.loc[measured, "close"].abs().replace(0, np.nan)
+        tr_bps = (rng[measured] / base * 10_000).replace([np.inf, -np.inf], np.nan).dropna()
         med_tr = float(tr_bps.median()) if len(tr_bps) else None
     else:
-        zero_range = 0.0
+        zero_range = None
         med_tr = None
+    unmeasured_rows = int(len(df)) - measured_rows
+    ohlc_complete = bool(measured_rows) and unmeasured_rows == 0
 
     if has_volume:
         v = pd.to_numeric(df[lower["volume"]], errors="coerce")
@@ -142,10 +154,14 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
         "duplicate_timestamp_ratio": round(dup, 6),
         "backward_timestamp_ratio": round(backward, 6),
         "fractional_timestamp_ratio": round(frac, 6),
-        "zero_range_ratio": round(zero_range, 6),
+        "zero_range_ratio": None if zero_range is None else round(zero_range, 6),
         "median_true_range_bps": None if med_tr is None else round(med_tr, 6),
         "has_volume": has_volume,
     }
+    if not ohlc_complete:
+        # Preserve existing signatures for fully measured data while preventing
+        # partial price measurements from sharing a complete sample's identity.
+        mechanics["ohlc_sample_is_complete"] = False
     # Metrics come from the head sample only. When the file is longer than the
     # sample, a whole-file mechanics claim cannot be made, so the class fails
     # closed instead of presenting head-sample behaviour as file-wide fact.
@@ -171,6 +187,8 @@ def profile_csv(path: Path, sample_rows: int = 50_000) -> SourceProfile:
         median_delta_seconds=med, p05_delta_seconds=p05, p95_delta_seconds=p95,
         regularity_ratio=reg, duplicate_timestamp_ratio=dup, backward_timestamp_ratio=backward,
         fractional_timestamp_ratio=frac, zero_range_ratio=zero_range,
+        ohlc_sample_rows_measured=measured_rows, ohlc_sample_rows_unmeasured=unmeasured_rows,
+        ohlc_sample_is_complete=ohlc_complete,
         median_true_range_bps=med_tr, volume_non_null_ratio=vol_ratio,
         mechanics_class=mechanics_class, mechanics_signature=stable_hash(mechanics)[:20],
         rows_sampled=rows_sampled, mechanics_is_partial_scan=partial_scan,
