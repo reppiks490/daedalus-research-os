@@ -66,13 +66,13 @@ class RobustnessReport:
     cost_surface: tuple[StressPoint, ...]
     threshold_surface: tuple[StressPoint, ...]
     development_feature_ablation_auc: dict[str, float]
-    development_base_auc: float
+    development_base_auc: float | None
     bootstrap: BootstrapEvidence
     temporal_segments: tuple[TemporalSegmentEvidence, ...]
     robustness_score: float
     worst_cost_return: float
     worst_threshold_sharpe_like: float
-    max_development_ablation_auc_drop: float
+    max_development_ablation_auc_drop: float | None
     cost_survival_rate: float
     threshold_survival_rate: float
     temporal_survival_rate: float
@@ -82,8 +82,16 @@ class RobustnessReport:
         return self.development_feature_ablation_auc
 
     @property
-    def max_ablation_auc_drop(self) -> float:
+    def max_ablation_auc_drop(self) -> float | None:
         return self.max_development_ablation_auc_drop
+
+    @property
+    def temporal_segment_count(self) -> int:
+        return len(self.temporal_segments)
+
+    @property
+    def temporal_evaluable_segment_count(self) -> int:
+        return sum(bool(segment.metrics.get("auc_defined", False)) for segment in self.temporal_segments)
 
     def to_dict(self) -> dict:
         return {
@@ -100,6 +108,8 @@ class RobustnessReport:
             "cost_survival_rate": self.cost_survival_rate,
             "threshold_survival_rate": self.threshold_survival_rate,
             "temporal_survival_rate": self.temporal_survival_rate,
+            "temporal_segment_count": self.temporal_segment_count,
+            "temporal_evaluable_segment_count": self.temporal_evaluable_segment_count,
         }
 
 
@@ -328,29 +338,30 @@ def development_ensemble_feature_ablation_auc(
     purge_bars: int,
     random_state: int,
     max_groups: int,
-) -> tuple[float, dict[str, float]]:
+) -> tuple[float | None, dict[str, float]]:
     """Development-only feature-group ablation for the frozen ensemble definition.
 
     A final internal validation slice is carved out of development data with a purge gap.
     The same pre-frozen component weights are used for the base and every ablation so the
     diagnostic cannot opportunistically reweight models after seeing ablation outcomes.
+    An unevaluable development slice has no measured base AUC.
     """
     n = len(x_dev)
     if n < 160 or y_dev.nunique() < 2 or not weights:
-        return 0.5, {}
+        return None, {}
     val_size = max(80, min(500, n // 5))
     val_start = n - val_size
     train_end = max(0, val_start - max(1, int(purge_bars)))
     if train_end < 80:
-        return 0.5, {}
+        return None, {}
     xt, yt = x_dev.iloc[:train_end], y_dev.iloc[:train_end]
     xv, yv = x_dev.iloc[val_start:], y_dev.iloc[val_start:]
     if yt.nunique() < 2 or yv.nunique() < 2:
-        return 0.5, {}
+        return None, {}
 
     selected = [name for name, w in sorted(weights.items()) if w > 0 and name in model_specs]
     if not selected:
-        return 0.5, {}
+        return None, {}
 
     def predict(columns: list[str]) -> np.ndarray:
         probability_map: dict[str, np.ndarray] = {}
@@ -399,10 +410,13 @@ def temporal_segment_evidence(
         a, b = int(cuts[i]), int(cuts[i + 1])
         if b - a < 20:
             continue
+        segment_y = np.asarray(y_true, dtype=int)[a:b]
+        segment_p = np.asarray(probabilities, dtype=float)[a:b]
+        segment_r = np.asarray(future_ret, dtype=float)[a:b]
         m = evaluate_predictions(
-            np.asarray(y_true)[a:b],
-            np.asarray(probabilities)[a:b],
-            np.asarray(future_ret)[a:b],
+            segment_y,
+            segment_p,
+            segment_r,
             base_threshold,
             base_cost_bps,
             horizon_bars=horizon_bars,
@@ -410,7 +424,15 @@ def temporal_segment_evidence(
             baseline_probability=baseline_probability,
             source_positions=np.asarray(source_positions)[a:b],
         ).to_dict()
-        survived = bool(m["auc"] >= 0.5 and m["brier_improvement"] >= 0.0)
+        # Match the metric's row filter: a class lost to unusable predictions or
+        # returns cannot supply ranking evidence for this temporal block.
+        finite = np.isfinite(segment_p) & np.isfinite(segment_r)
+        m["auc_observation_count"] = int(finite.sum())
+        m["auc_class_count"] = len(np.unique(segment_y[finite]))
+        m["auc_defined"] = m["auc_class_count"] > 1
+        if not m["auc_defined"]:
+            m["auc"] = None
+        survived = bool(m["auc_defined"] and m["auc"] >= 0.5 and m["brier_improvement"] >= 0.0)
         out.append(TemporalSegmentEvidence(i, a, b - 1, m, survived))
     return tuple(out)
 
@@ -466,10 +488,14 @@ def build_robustness_report(
         positions,
     )
     ablations = dict(development_feature_ablation_auc or {})
-    base_auc = float(development_base_auc) if development_base_auc is not None else 0.5
+    base_auc = float(development_base_auc) if development_base_auc is not None else None
+    if base_auc is not None and not np.isfinite(base_auc):
+        base_auc = None
     worst_cost_return = min((p.metrics["cumulative_return"] for p in cost_surface), default=0.0)
     worst_threshold_sharpe = min((p.metrics["trade_sharpe_like"] for p in threshold_surface), default=0.0)
-    max_auc_drop = max((max(0.0, base_auc - auc) for auc in ablations.values()), default=0.0)
+    max_auc_drop = None
+    if base_auc is not None and ablations and all(np.isfinite(auc) for auc in ablations.values()):
+        max_auc_drop = max(max(0.0, base_auc - auc) for auc in ablations.values())
     cost_survival = float(np.mean([
         p.metrics["trade_count"] > 0 and p.metrics["cumulative_return"] > 0.0 and p.metrics["profit_factor"] > 1.0
         for p in cost_surface
@@ -478,7 +504,8 @@ def build_robustness_report(
         p.metrics["trade_count"] > 0 and p.metrics["cumulative_return"] > 0.0 and p.metrics["profit_factor"] > 1.0
         for p in threshold_surface
     ])) if threshold_surface else 0.0
-    ablation_stability = float(np.clip(1.0 - max_auc_drop / 0.15, 0.0, 1.0))
+    # Missing comparisons earn no stability credit; a measured zero drop still does.
+    ablation_stability = float(np.clip(1.0 - max_auc_drop / 0.15, 0.0, 1.0)) if max_auc_drop is not None else 0.0
     bootstrap = moving_block_bootstrap_evidence(
         probabilities,
         future_ret,
@@ -504,7 +531,9 @@ def build_robustness_report(
         positions,
         segments=max(1, int(temporal_segments)),
     )
-    temporal_survival = float(np.mean([s.survived for s in temporal])) if temporal else 0.5
+    # Retain unavailable blocks in the denominator. Counts distinguish a conservative
+    # zero contribution without any segments from measured non-survival.
+    temporal_survival = float(np.mean([s.survived for s in temporal])) if temporal else 0.0
     robustness = float(np.mean([
         cost_survival,
         threshold_survival,
@@ -522,7 +551,7 @@ def build_robustness_report(
         robustness_score=robustness,
         worst_cost_return=float(worst_cost_return),
         worst_threshold_sharpe_like=float(worst_threshold_sharpe),
-        max_development_ablation_auc_drop=float(max_auc_drop),
+        max_development_ablation_auc_drop=max_auc_drop,
         cost_survival_rate=cost_survival,
         threshold_survival_rate=threshold_survival,
         temporal_survival_rate=temporal_survival,

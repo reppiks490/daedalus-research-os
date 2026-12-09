@@ -32,7 +32,7 @@ def decide(
     temporal_survival_rate: float = 1.0,
     regime_survival_rate: float | None = None,
     mean_ensemble_disagreement: float = 0.0,
-    max_feature_ablation_auc_drop: float = 0.0,
+    max_feature_ablation_auc_drop: float | None = 0.0,
     execution_safe_identity: bool = True,
     holdout_protocol_clean: bool = True,
 ) -> PromotionDecision:
@@ -53,7 +53,10 @@ def decide(
         "bootstrap_positive_fraction": bootstrap_positive_fraction >= cfg.min_bootstrap_positive_fraction,
         "temporal_survival_rate": temporal_survival_rate >= cfg.min_temporal_survival_rate,
         "ensemble_disagreement": mean_ensemble_disagreement <= cfg.max_mean_ensemble_disagreement,
-        "feature_ablation_auc_drop": max_feature_ablation_auc_drop <= cfg.max_feature_ablation_auc_drop,
+        "feature_ablation_auc_drop": (
+            max_feature_ablation_auc_drop is not None
+            and max_feature_ablation_auc_drop <= cfg.max_feature_ablation_auc_drop
+        ),
         "holdout_protocol_clean": bool(holdout_protocol_clean),
     }
     if regime_survival_rate is not None:
